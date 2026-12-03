@@ -35,6 +35,46 @@ NodePosition *find_pos(SimConfig *c, int id) {
     return NULL;
 }
 
+/* Grow one of the dynamically sized arrays when the requested count exceeds
+   the current capacity. Growth is geometric and clamped to the compile-time
+   limits, so realloc calls stay amortized O(1) and memory stays bounded. */
+static int grow_nodes(SimConfig *c, size_t need) {
+    if (need <= c->node_capacity) return 1;
+    size_t cap = c->node_capacity ? c->node_capacity*2 : 1;
+    if (cap < need) cap = need;
+    if (cap > MAX_NODES) cap = MAX_NODES;
+    if (cap < need) return 0;
+    Node *p = realloc(c->nodes, cap*sizeof(*p));
+    if (!p) return 0;
+    c->nodes = p;
+    c->node_capacity = cap;
+    return 1;
+}
+static int grow_positions(SimConfig *c, size_t need) {
+    if (need <= c->pos_capacity) return 1;
+    size_t cap = c->pos_capacity ? c->pos_capacity*2 : 1;
+    if (cap < need) cap = need;
+    if (cap > MAX_NODES) cap = MAX_NODES;
+    if (cap < need) return 0;
+    NodePosition *p = realloc(c->positions, cap*sizeof(*p));
+    if (!p) return 0;
+    c->positions = p;
+    c->pos_capacity = cap;
+    return 1;
+}
+static int grow_arrays(Node *n, size_t need) {
+    if (need <= n->array_capacity) return 1;
+    size_t cap = n->array_capacity ? n->array_capacity*2 : 1;
+    if (cap < need) cap = need;
+    if (cap > MAX_ARRAYS_PER_NODE) cap = MAX_ARRAYS_PER_NODE;
+    if (cap < need) return 0;
+    ArrayMount *p = realloc(n->arrays, cap*sizeof(*p));
+    if (!p) return 0;
+    n->arrays = p;
+    n->array_capacity = cap;
+    return 1;
+}
+
 int config_load(SimConfig *c, const char *ini) {
     if (!c || !ini) return 0;
     memset(c,0,sizeof(*c));
@@ -66,15 +106,18 @@ int config_load(SimConfig *c, const char *ini) {
         int fields=sscanf(line,"%d,%63[^,],%d,%15[^,],%259[^,],%d,%f,%f",&id,name,&enabled,state_text,trajectory,&tx_array_id,&beam_azimuth,&beam_elevation);
         if (fields!=8) continue; /* header or malformed line */
         if (c->nn>=MAX_NODES || id<0 || id>3 || find_node(c,id)) { fclose(f); return 0; }
+        if (!grow_nodes(c,c->nn+1) || !grow_positions(c,c->np+1)) { fclose(f); return 0; }
         Node *n=&c->nodes[c->nn]; NodePosition *p=&c->positions[c->np];
         memset(n,0,sizeof(*n)); memset(p,0,sizeof(*p));
+        /* Register the slots before filling them so that config_free() can
+           release partially initialized nodes if a later step fails. */
+        c->nn++; c->np++;
         if (!parse_state(state_text,&n->tr_state)) { fclose(f); return 0; }
         if (tx_array_id < -1) { fprintf(stderr,"Node %d has invalid tx_array_id %d (use -1 or a valid array ID)\n",id,tx_array_id); fclose(f); return 0; }
         n->id=id; n->enabled=enabled; n->tx_array_id=tx_array_id; n->beam_direction=(BeamDirection){beam_azimuth,beam_elevation}; snprintf(n->name,sizeof(n->name),"%s",name);
         p->id=id; p->enabled=enabled; snprintf(p->name,sizeof(p->name),"%s",name);
         snprintf(p->trajectory_file,sizeof(p->trajectory_file),"%s",trajectory);
         if (!path_join(full,sizeof(full),base,trajectory) || !load_trajectory(p,full)) { fclose(f); return 0; }
-        c->nn++; c->np++;
     }
     fclose(f);
 
@@ -89,6 +132,7 @@ int config_load(SimConfig *c, const char *ini) {
         if (fields!=16) continue; /* header line */
         Node *n=find_node(c,nid);
         if (!n || n->array_count>=MAX_ARRAYS_PER_NODE || nh>65535 || nv>65535) { fclose(f); return 0; }
+        if (!grow_arrays(n,n->array_count+1)) { fclose(f); return 0; }
         ArrayMount *a=&n->arrays[n->array_count++];
         memset(a,0,sizeof(*a));
         a->id=aid; a->enabled=enabled; snprintf(a->name,sizeof(a->name),"%s",name);
@@ -105,7 +149,7 @@ int config_load(SimConfig *c, const char *ini) {
             if (c->nodes[i].arrays[a].id==c->nodes[i].tx_array_id && c->nodes[i].arrays[a].enabled) found=1;
         if (!found) { fprintf(stderr,"Node %d specifies missing/disabled TX array ID %d\n",c->nodes[i].id,c->nodes[i].tx_array_id); return 0; }
     }
-    memcpy(g_node_positions,c->positions,sizeof(c->positions));
+    memcpy(g_node_positions,c->positions,c->np*sizeof(*c->positions));
     g_node_position_count=c->np;
     return 1;
 }
@@ -113,6 +157,9 @@ int config_load(SimConfig *c, const char *ini) {
 void config_free(SimConfig *c) {
     if (!c) return;
     for (size_t i=0;i<c->np;i++) free(c->positions[i].trajectory);
+    for (size_t i=0;i<c->nn;i++) free(c->nodes[i].arrays);
+    free(c->positions);
+    free(c->nodes);
     memset(c,0,sizeof(*c));
     g_node_position_count=0;
 }
